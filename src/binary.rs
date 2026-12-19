@@ -26,9 +26,9 @@ use std::sync::Arc;
 use goblin::mach::{
     Mach, MachO,
     load_command::{
-        CommandVariant, DyldInfoCommand, LC_VERSION_MIN_IPHONEOS, LC_VERSION_MIN_MACOSX,
-        LC_VERSION_MIN_TVOS, LC_VERSION_MIN_WATCHOS, LinkeditDataCommand, PLATFORM_IOS,
-        PLATFORM_MACOS, PLATFORM_TVOS, PLATFORM_WATCHOS,
+        CommandVariant, DyldInfoCommand, DysymtabCommand, LC_VERSION_MIN_IPHONEOS,
+        LC_VERSION_MIN_MACOSX, LC_VERSION_MIN_TVOS, LC_VERSION_MIN_WATCHOS, LinkeditDataCommand,
+        PLATFORM_IOS, PLATFORM_MACOS, PLATFORM_TVOS, PLATFORM_WATCHOS,
     },
 };
 
@@ -50,7 +50,7 @@ use crate::{
     objc::ObjcRuntime,
     segment::{SectionIter, SegmentIter},
     swift::SwiftRuntime,
-    symbol::SymbolIter,
+    symbol::{Symbol, SymbolIter},
     unwind::UnwindInfo,
     util::{read_u32_le_at, read_uleb128, vm_to_file_offset_in},
 };
@@ -102,6 +102,15 @@ pub struct MachoBinary<'a> {
     /// The first `LC_DYLD_EXPORTS_TRIE`, which dyld prefers over the
     /// `LC_DYLD_INFO` export trie.
     exports_trie_cmd: Option<LinkeditDataCommand>,
+    /// The first `LC_DYSYMTAB`, holding the indirect symbol table used by
+    /// `S_SYMBOL_STUBS` and symbol pointer sections.
+    dysymtab_cmd: Option<DysymtabCommand>,
+    /// Number of symbols declared by `LC_SYMTAB` (bounds [`Self::symbol_at`]).
+    symtab_nsyms: usize,
+    /// Per-segment `(reserved1, reserved2)` pairs read from the raw
+    /// `LC_SEGMENT` / `LC_SEGMENT_64` section headers (goblin's `Section`
+    /// drops these two fields).
+    section_reserved: Vec<Vec<(u32, u32)>>,
 }
 
 impl<'a> MachoBinary<'a> {
@@ -180,6 +189,18 @@ impl<'a> MachoBinary<'a> {
         let mut code_signature_cmd = None;
         let mut dyld_info_cmd = None;
         let mut exports_trie_cmd = None;
+        let mut dysymtab_cmd = None;
+        let mut symtab_nsyms: usize = 0;
+        let mut section_reserved: Vec<Vec<(u32, u32)>> = Vec::new();
+        let little = macho.little_endian;
+        let read_u32 = |at: usize| -> Option<u32> {
+            let arr: [u8; 4] = data.get(at..at.checked_add(4)?)?.try_into().ok()?;
+            Some(if little {
+                u32::from_le_bytes(arr)
+            } else {
+                u32::from_be_bytes(arr)
+            })
+        };
 
         for lc in &macho.load_commands {
             match &lc.command {
@@ -274,6 +295,48 @@ impl<'a> MachoBinary<'a> {
                 CommandVariant::DyldExportsTrie(c) => {
                     exports_trie_cmd = exports_trie_cmd.or(Some(*c));
                 }
+                CommandVariant::Symtab(c) => {
+                    if symtab_nsyms == 0 {
+                        symtab_nsyms = c.nsyms as usize;
+                    }
+                }
+                CommandVariant::Dysymtab(c) => {
+                    dysymtab_cmd = dysymtab_cmd.or(Some(*c));
+                }
+                CommandVariant::Segment32(c) => {
+                    // 56-byte segment_command header; 68-byte section header
+                    // with reserved1 at +60 and reserved2 at +64.
+                    let mut pairs = Vec::with_capacity(c.nsects as usize);
+                    if let Some(base) = lc.offset.checked_add(56) {
+                        for i in 0..(c.nsects as usize) {
+                            let Some(off) = i.checked_mul(68).and_then(|s| base.checked_add(s))
+                            else {
+                                break;
+                            };
+                            let r1 = off.checked_add(60).and_then(read_u32).unwrap_or(0);
+                            let r2 = off.checked_add(64).and_then(read_u32).unwrap_or(0);
+                            pairs.push((r1, r2));
+                        }
+                    }
+                    section_reserved.push(pairs);
+                }
+                CommandVariant::Segment64(c) => {
+                    // 72-byte segment_command_64 header; 80-byte section_64
+                    // header with reserved1 at +68 and reserved2 at +72.
+                    let mut pairs = Vec::with_capacity(c.nsects as usize);
+                    if let Some(base) = lc.offset.checked_add(72) {
+                        for i in 0..(c.nsects as usize) {
+                            let Some(off) = i.checked_mul(80).and_then(|s| base.checked_add(s))
+                            else {
+                                break;
+                            };
+                            let r1 = off.checked_add(68).and_then(read_u32).unwrap_or(0);
+                            let r2 = off.checked_add(72).and_then(read_u32).unwrap_or(0);
+                            pairs.push((r1, r2));
+                        }
+                    }
+                    section_reserved.push(pairs);
+                }
                 _ => {}
             }
         }
@@ -295,6 +358,9 @@ impl<'a> MachoBinary<'a> {
             code_signature_cmd,
             dyld_info_cmd,
             exports_trie_cmd,
+            dysymtab_cmd,
+            symtab_nsyms,
+            section_reserved,
         };
         // Pre-walk the function-starts stream so Header can answer
         // `function_starts_count()` cheaply.
@@ -308,6 +374,62 @@ impl<'a> MachoBinary<'a> {
     /// container. For thin binaries this is `1`.
     pub fn fat_arch_count(&self) -> u32 {
         self.fat_arch_count
+    }
+
+    /// Indirect symbol table entries from `LC_DYSYMTAB` (`indirectsymoff` /
+    /// `nindirectsyms`). Each entry is either an index into `LC_SYMTAB` or a
+    /// sentinel (`INDIRECT_SYMBOL_LOCAL` / `INDIRECT_SYMBOL_ABS`).
+    ///
+    /// Returns an empty `Vec` when `LC_DYSYMTAB` is absent or its table runs
+    /// past the end of the slice.
+    pub fn indirect_symbols(&self) -> Vec<u32> {
+        let Some(cmd) = self.dysymtab_cmd else {
+            return Vec::new();
+        };
+        let off = cmd.indirectsymoff as usize;
+        let count = cmd.nindirectsyms as usize;
+        let Some(byte_len) = count.checked_mul(4) else {
+            return Vec::new();
+        };
+        let Some(end) = off.checked_add(byte_len) else {
+            return Vec::new();
+        };
+        let Some(slice) = self.data.get(off..end) else {
+            return Vec::new();
+        };
+        let little = self.macho.little_endian;
+        slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| {
+                if little {
+                    u32::from_le_bytes(bytes)
+                } else {
+                    u32::from_be_bytes(bytes)
+                }
+            })
+            .collect()
+    }
+
+    /// Indexed lookup into `LC_SYMTAB` by symbol-table index (as named by
+    /// [`Self::indirect_symbols`]).
+    pub fn symbol_at(&self, index: usize) -> Option<Symbol<'a, '_>> {
+        if index >= self.symtab_nsyms {
+            return None;
+        }
+        let (name, nlist) = self.macho.symbols.as_ref()?.get(index).ok()?;
+        Some(Symbol::from_nlist(name, nlist))
+    }
+
+    /// Resolves a 1-based two-level dylib ordinal (`(n_desc >> 8) as u8`) to
+    /// the corresponding `LC_LOAD_*_DYLIB` install name.
+    pub fn dylib_at_ordinal(&self, ordinal: u8) -> Option<&'a str> {
+        if ordinal == 0 {
+            return None;
+        }
+        let dylibs = dylib_ordinals(self.data, &self.macho.load_commands);
+        dylibs.get(usize::from(ordinal).checked_sub(1)?).copied()
     }
 
     /// Returns the on-disk bytes that back this Mach-O slice.
@@ -329,7 +451,7 @@ impl<'a> MachoBinary<'a> {
     /// Iterator over `LC_SEGMENT` / `LC_SEGMENT_64` load commands
     /// in load-command order.
     pub fn segments(&self) -> SegmentIter<'a, '_> {
-        SegmentIter::new(&self.macho.segments)
+        SegmentIter::new(&self.macho.segments, &self.section_reserved)
     }
 
     /// Iterator flattening every section across every segment.
@@ -339,7 +461,7 @@ impl<'a> MachoBinary<'a> {
     /// `Segment::sections` if you need to keep the segment
     /// hierarchy.
     pub fn sections(&self) -> SectionIter<'a, '_> {
-        SectionIter::new(&self.macho.segments)
+        SectionIter::new(&self.macho.segments, &self.section_reserved)
     }
 
     /// Iterator over the `LC_SYMTAB` nlist symbol table.

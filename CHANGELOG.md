@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0]
+
+This release exposes what a disassembler needs to name the targets of
+classic symbol stubs: the `LC_DYSYMTAB` indirect symbol table, the two
+section-header fields that index into it, and an indexed `LC_SYMTAB`
+lookup.
+
+### Added
+
+- `MachoBinary::indirect_symbols()` returns the `LC_DYSYMTAB` indirect
+  symbol table (`indirectsymoff` / `nindirectsyms`). Each entry is an
+  `LC_SYMTAB` index or one of the `INDIRECT_SYMBOL_LOCAL` /
+  `INDIRECT_SYMBOL_ABS` sentinels. The result is empty when the command
+  is absent or its table runs past the end of the slice.
+- `MachoBinary::symbol_at()` looks up an `LC_SYMTAB` entry by index,
+  bounded by the `nsyms` that `LC_SYMTAB` states.
+- `MachoBinary::dylib_at_ordinal()` resolves a 1-based two-level
+  namespace library ordinal to the install name of the matching
+  dependency load command.
+- `Section::reserved1()` and `Section::reserved2()` return the two
+  section-header fields goblin drops. They are read from the raw
+  `LC_SEGMENT` / `LC_SEGMENT_64` headers with bounded reads, and are `0`
+  when a header cannot be read. For `S_SYMBOL_STUBS` and the lazy and
+  non-lazy symbol-pointer sections, `reserved1` is the section's first
+  index into the indirect symbol table. For `S_SYMBOL_STUBS`, `reserved2`
+  is the size of one stub.
+- `Symbol::dylib_ordinal()` returns the library ordinal held in the high
+  byte of `n_desc` (`GET_LIBRARY_ORDINAL`).
+- `Symbol::from_nlist()` builds a `Symbol` from a goblin
+  `(name, Nlist)` entry.
+
+### Changed
+
+- **Breaking.** `SegmentIter::new` and `SectionIter::new` take a second
+  argument: one list of `(reserved1, reserved2)` pairs per segment, in
+  segment order.
+- Dependencies updated: `plist` 1.10.5, `blake3` 1.8.9, `sha2` 0.11.3,
+  `tracing` 0.1.45.
+
 ## [0.2.0]
 
 Exports and imports are no longer read through goblin: this release
@@ -173,6 +212,7 @@ they stated before.
 
 Initial release.
 
+[0.3.0]: https://github.com/ATRAPSLLC/darwinscope/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ATRAPSLLC/darwinscope/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/ATRAPSLLC/darwinscope/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/ATRAPSLLC/darwinscope/compare/v0.1.2...v0.1.3

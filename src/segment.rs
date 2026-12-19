@@ -40,11 +40,12 @@ const SECTION_TYPE_MASK: u32 = 0x0000_00ff;
 /// [`MachoBinary`](crate::binary::MachoBinary).
 pub struct Segment<'a, 'p> {
     inner: &'p GoblinSegment<'a>,
+    reserved: &'p [(u32, u32)],
 }
 
 impl<'a, 'p> Segment<'a, 'p> {
-    fn new(inner: &'p GoblinSegment<'a>) -> Self {
-        Self { inner }
+    fn new(inner: &'p GoblinSegment<'a>, reserved: &'p [(u32, u32)]) -> Self {
+        Self { inner, reserved }
     }
 
     /// Segment name (`__TEXT`, `__DATA`, …) with the trailing NULs
@@ -100,8 +101,10 @@ impl<'a, 'p> Segment<'a, 'p> {
     /// Sections contained in this segment.
     pub fn sections(&self) -> SectionIter<'a, 'p> {
         SectionIter {
-            segments: SegmentSource::Single(Some(self.inner)),
+            segments: SegmentSource::Single(Some((self.inner, self.reserved))),
             current: None,
+            current_reserved: &[],
+            section_index: 0,
             _parent: PhantomData,
         }
     }
@@ -130,13 +133,15 @@ impl core::fmt::Debug for Segment<'_, '_> {
 /// Iterator over [`Segment`]s in load-command order.
 pub struct SegmentIter<'a, 'p> {
     inner: core::slice::Iter<'p, GoblinSegment<'a>>,
+    reserved: core::slice::Iter<'p, Vec<(u32, u32)>>,
 }
 
 impl<'a, 'p> SegmentIter<'a, 'p> {
     /// The iterator over `slice`, the image's segment table.
-    pub fn new(slice: &'p [GoblinSegment<'a>]) -> Self {
+    pub fn new(slice: &'p [GoblinSegment<'a>], reserved: &'p [Vec<(u32, u32)>]) -> Self {
         Self {
             inner: slice.iter(),
+            reserved: reserved.iter(),
         }
     }
 }
@@ -144,7 +149,9 @@ impl<'a, 'p> SegmentIter<'a, 'p> {
 impl<'a, 'p> Iterator for SegmentIter<'a, 'p> {
     type Item = Segment<'a, 'p>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(Segment::new)
+        let seg = self.inner.next()?;
+        let res = self.reserved.next().map_or(&[][..], Vec::as_slice);
+        Some(Segment::new(seg, res))
     }
 }
 
@@ -152,6 +159,8 @@ impl<'a, 'p> Iterator for SegmentIter<'a, 'p> {
 pub struct Section<'a, 'p> {
     inner: GoblinSection,
     body: &'a [u8],
+    reserved1: u32,
+    reserved2: u32,
     _parent: PhantomData<&'p ()>,
 }
 
@@ -202,6 +211,19 @@ impl<'a, 'p> Section<'a, 'p> {
     /// high 24).
     pub fn flags(&self) -> u32 {
         self.inner.flags
+    }
+
+    /// `section.reserved1` - for `S_SYMBOL_STUBS` and lazy/non-lazy symbol
+    /// pointer sections, the starting index into `LC_DYSYMTAB`'s indirect
+    /// symbol table (`MachoBinary::indirect_symbols`).
+    pub fn reserved1(&self) -> u32 {
+        self.reserved1
+    }
+
+    /// `section.reserved2` - for `S_SYMBOL_STUBS` sections, the byte size of
+    /// each stub entry.
+    pub fn reserved2(&self) -> u32 {
+        self.reserved2
     }
 
     /// Section type - the low 8 bits of `flags`.
@@ -277,14 +299,21 @@ impl core::fmt::Debug for Section<'_, '_> {
 /// Source of segments for a [`SectionIter`] - either flat across all
 /// of them, or scoped to a single segment.
 enum SegmentSource<'a, 'p> {
-    All(core::slice::Iter<'p, GoblinSegment<'a>>),
-    Single(Option<&'p GoblinSegment<'a>>),
+    All(
+        core::slice::Iter<'p, GoblinSegment<'a>>,
+        core::slice::Iter<'p, Vec<(u32, u32)>>,
+    ),
+    Single(Option<(&'p GoblinSegment<'a>, &'p [(u32, u32)])>),
 }
 
 impl<'a, 'p> SegmentSource<'a, 'p> {
-    fn next(&mut self) -> Option<&'p GoblinSegment<'a>> {
+    fn next(&mut self) -> Option<(&'p GoblinSegment<'a>, &'p [(u32, u32)])> {
         match self {
-            Self::All(it) => it.next(),
+            Self::All(it, res) => {
+                let seg = it.next()?;
+                let r = res.next().map_or(&[][..], Vec::as_slice);
+                Some((seg, r))
+            }
             Self::Single(slot) => slot.take(),
         }
     }
@@ -294,16 +323,20 @@ impl<'a, 'p> SegmentSource<'a, 'p> {
 pub struct SectionIter<'a, 'p> {
     segments: SegmentSource<'a, 'p>,
     current: Option<GoblinSectionIter<'a>>,
+    current_reserved: &'p [(u32, u32)],
+    section_index: usize,
     _parent: PhantomData<&'p ()>,
 }
 
 impl<'a, 'p> SectionIter<'a, 'p> {
     /// The iterator over every section of every segment in `slice`,
     /// in segment order.
-    pub fn new(slice: &'p [GoblinSegment<'a>]) -> Self {
+    pub fn new(slice: &'p [GoblinSegment<'a>], reserved: &'p [Vec<(u32, u32)>]) -> Self {
         Self {
-            segments: SegmentSource::All(slice.iter()),
+            segments: SegmentSource::All(slice.iter(), reserved.iter()),
             current: None,
+            current_reserved: &[],
+            section_index: 0,
             _parent: PhantomData,
         }
     }
@@ -316,9 +349,15 @@ impl<'a, 'p> Iterator for SectionIter<'a, 'p> {
             if let Some(it) = &mut self.current {
                 match it.next() {
                     Some(Ok((section, data))) => {
+                        let idx = self.section_index;
+                        self.section_index = self.section_index.saturating_add(1);
+                        let (reserved1, reserved2) =
+                            self.current_reserved.get(idx).copied().unwrap_or((0, 0));
                         return Some(Section {
                             inner: section,
                             body: data,
+                            reserved1,
+                            reserved2,
                             _parent: PhantomData,
                         });
                     }
@@ -327,6 +366,7 @@ impl<'a, 'p> Iterator for SectionIter<'a, 'p> {
                         // skip malformed rows. With the `tracing`
                         // feature the underlying goblin error is
                         // already logged at debug level.
+                        self.section_index = self.section_index.saturating_add(1);
                         continue;
                     }
                     None => {
@@ -334,8 +374,10 @@ impl<'a, 'p> Iterator for SectionIter<'a, 'p> {
                     }
                 }
             }
-            let next_segment = self.segments.next()?;
+            let (next_segment, next_reserved) = self.segments.next()?;
             self.current = Some(next_segment.into_iter());
+            self.current_reserved = next_reserved;
+            self.section_index = 0;
         }
     }
 }

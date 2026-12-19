@@ -28,6 +28,15 @@ pub struct Symbol<'a, 'p> {
 }
 
 impl<'a, 'p> Symbol<'a, 'p> {
+    /// Builds a symbol view from a decoded goblin `(name, nlist)` entry.
+    pub fn from_nlist(name: &'a str, nlist: Nlist) -> Self {
+        Self {
+            name,
+            nlist,
+            _parent: PhantomData,
+        }
+    }
+
     /// Symbol name from the binary's string table.
     pub fn name(&self) -> &'a str {
         self.name
@@ -72,6 +81,12 @@ impl<'a, 'p> Symbol<'a, 'p> {
     /// lookups).
     pub fn n_desc(&self) -> u16 {
         self.nlist.n_desc
+    }
+
+    /// 1-based two-level namespace library ordinal encoded in the high byte of
+    /// `nlist.n_desc` (`GET_LIBRARY_ORDINAL`), or `0` for self/flat-namespace.
+    pub fn dylib_ordinal(&self) -> u8 {
+        self.nlist.n_desc.wrapping_shr(8) as u8
     }
 
     /// `nlist.n_value` - symbol VM address (for `Section` symbols)
