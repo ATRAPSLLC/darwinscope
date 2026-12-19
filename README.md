@@ -15,6 +15,7 @@ metadata.
 | Header + load commands        | `mach_header_64`, all `LC_*`                        |
 | Segments + sections           | `LC_SEGMENT_64`                                     |
 | Symbols                       | `LC_SYMTAB`                                         |
+| Indirect symbols (stubs)      | `LC_DYSYMTAB`, section `reserved1` / `reserved2`    |
 | Imports                       | bind opcodes / `LC_DYLD_CHAINED_FIXUPS`             |
 | Exports                       | export trie / `LC_DYLD_EXPORTS_TRIE`                |
 | Dylibs                        | `LC_LOAD_DYLIB` family                              |
